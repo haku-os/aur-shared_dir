@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- fix: 🐛 Replace empty directories with slice symlinks ([#16](https://github.com/haku-os/aur-shared_dir/pull/16)). <!-- changelog-pr:16 -->
+
+
 ### Added
 
 - feat: ✨ Clone slice repos and deliver links from --slice ([#12](https://github.com/haku-os/aur-shared_dir/pull/12)). <!-- changelog-pr:12 -->
