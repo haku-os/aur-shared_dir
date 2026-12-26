@@ -797,13 +797,26 @@ for safe_path in /z '/z/*' /z-drive '/z-drive/*' /zt '/zt/*' \
     fail "--slice did not mark $safe_path as a git safe.directory"
 done
 
-# XDG trash on the shared tops.
+# XDG trash on the shared tops and per-user freedesktop mountpoint trash.
 for trash_root in /z /z-drive /zt /z-home-repos /opt/android-sdk /z/android-projects; do
   [[ -d $slice_fs$trash_root/.Trash ]] || \
     fail "--slice did not create XDG trash at $trash_root/.Trash"
   trash_mode="$(stat -c %a "$slice_fs$trash_root/.Trash")"
   [[ $trash_mode == *770 || $trash_mode == 1777 || $trash_mode == 3770 ]] || \
     fail "--slice trash at $trash_root/.Trash has mode $trash_mode"
+done
+
+[[ -d $slice_fs/.Trash-1000/files && -d $slice_fs/.Trash-1000/info ]] || \
+  fail '--slice did not create freedesktop per-user mountpoint trash .Trash-1000/{files,info}'
+[[ "$(stat -c %a "$slice_fs/.Trash-1000")" == 700 ]] || \
+  fail '--slice .Trash-1000 does not have mode 0700'
+grep -Fq "chown 1000:1000 $slice_fs/.Trash-1000 $slice_fs/.Trash-1000/files $slice_fs/.Trash-1000/info" "$slice_log" || \
+  fail '--slice did not chown .Trash-1000 to 1000:1000'
+
+# Home subdirectories and symlinks created for wheel members are chowned to the user.
+for owned_rel in Work Android .config/noctalia Pictures/Wallpapers .local/share/clavis/wallpapers Cloud; do
+  grep -Fq "chown -h 1000:1000 $slice/home/testuser/$owned_rel" "$slice_log" || \
+    fail "--slice did not chown -h $owned_rel to 1000:1000"
 done
 
 printf 'PASS: shared_dir smoke contract\n'

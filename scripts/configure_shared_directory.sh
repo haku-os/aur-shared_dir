@@ -289,8 +289,33 @@ configure_slice_clones() {
 link_slice_home() {
   local home=$1
   local prefix=$2
+  local owner_spec=${3:-}
   local zdrive="${prefix}/z-drive"
   local wall="${prefix}/z/wallpaper-collection"
+  local rel
+  local -a home_paths=(
+    _boveda
+    Cloud
+    Idalia
+    Uploads-Gracie
+    Vaughan
+    Work
+    Work/tries
+    Android
+    Android/Sdk
+    .local
+    .local/share
+    .local/share/clavis
+    .local/share/clavis/wallpapers
+    .local/share/clavis/wallpapers/video
+    Pictures
+    Pictures/Wallpapers
+    Pictures/Wallpapers/collection
+    Pictures/Wallpapers/video
+    .config
+    .config/noctalia
+    .config/noctalia/wallpapers
+  )
 
   ensure_symlink "${zdrive}/boveda" "${home}/_boveda"
   ensure_symlink "${zdrive}/cloud" "${home}/Cloud"
@@ -308,6 +333,14 @@ link_slice_home() {
   ensure_symlink "${wall}/video" "${home}/Pictures/Wallpapers/video"
   mkdir -p "${home}/.config/noctalia"
   ensure_symlink "$wall" "${home}/.config/noctalia/wallpapers"
+
+  if [[ -n $owner_spec ]]; then
+    for rel in "${home_paths[@]}"; do
+      if [[ -e "${home}/${rel}" || -L "${home}/${rel}" ]]; then
+        chown -h "$owner_spec" "${home}/${rel}" 2>/dev/null || true
+      fi
+    done
+  fi
 }
 
 configure_slice_links() {
@@ -318,10 +351,11 @@ configure_slice_links() {
   local group_line
   local members
   local user
+  local passwd_entry
   local home_dir
   local uid
+  local gid
   local -a users=()
-  local -a homes=("/etc/skel")
 
   if [[ -d ${craft}/.config/nvim ]]; then
     cvim_target="${craft}/.config/nvim"
@@ -333,20 +367,21 @@ configure_slice_links() {
   ensure_symlink "${nvims}/nvim2k" "${nvims}/2kvim"
   ensure_symlink "$cvim_target" "${nvims}/cvim"
 
+  link_slice_home "/etc/skel" "$prefix" ""
+
   group_line="$(getent group "$SHARE_GROUP" || true)"
   members="${group_line##*:}"
   IFS=',' read -r -a users <<< "$members"
   for user in "${users[@]}"; do
     [[ -n $user && $user != root ]] || continue
-    home_dir="$(getent passwd "$user" | cut -d: -f6 || true)"
-    uid="$(getent passwd "$user" | cut -d: -f3 || true)"
+    passwd_entry="$(getent passwd "$user" || true)"
+    [[ -n $passwd_entry ]] || continue
+    uid="$(cut -d: -f3 <<<"$passwd_entry")"
+    gid="$(cut -d: -f4 <<<"$passwd_entry")"
+    home_dir="$(cut -d: -f6 <<<"$passwd_entry")"
     [[ $uid != 0 && -n $home_dir && $home_dir != / ]] || continue
     mkdir -p "$home_dir"
-    homes+=("$home_dir")
-  done
-
-  for home_dir in "${homes[@]}"; do
-    link_slice_home "$home_dir" "$prefix"
+    link_slice_home "$home_dir" "$prefix" "${uid}:${gid}"
   done
 }
 
@@ -398,9 +433,37 @@ install_xdg_trash() {
   setfacl -d -m g:"$SHARE_GROUP":rwx -m m::rwx "$dir/.Trash" 2>/dev/null || true
 }
 
+install_xdg_mount_trash_for_user() {
+  local mount_root=$1
+  local uid=$2
+  local gid=$3
+  local trash_dir
+
+  if [[ $mount_root == / ]]; then
+    trash_dir="/.Trash-${uid}"
+  else
+    trash_dir="${mount_root%/}/.Trash-${uid}"
+  fi
+
+  mkdir -p "$trash_dir/files" "$trash_dir/info"
+  chmod 0700 "$trash_dir" "$trash_dir/files" "$trash_dir/info"
+  chown "${uid}:${gid}" "$trash_dir" "$trash_dir/files" "$trash_dir/info" 2>/dev/null || true
+}
+
 configure_slice_trash() {
   local prefix=$1
   local rel_dir
+  local mount_root
+  local seen_root
+  local already_seen
+  local group_line
+  local members
+  local user
+  local passwd_entry
+  local uid
+  local gid
+  local -a users=()
+  local -a mount_roots=()
   local -a trash_roots=(
     /z
     /z-drive
@@ -412,6 +475,42 @@ configure_slice_trash() {
 
   for rel_dir in "${trash_roots[@]}"; do
     install_xdg_trash "${prefix}${rel_dir}"
+  done
+
+  # Freedesktop XDG Trash resolves $topdir/.Trash-$uid on the mountpoint root
+  # of the filesystem holding /z* (usually / when /z is not a separate mount).
+  if [[ -n $prefix ]]; then
+    mount_roots=("$prefix")
+  else
+    for rel_dir in "${trash_roots[@]}"; do
+      [[ -d $rel_dir ]] || continue
+      mount_root="$(stat -c '%m' "$rel_dir" 2>/dev/null || printf '/')"
+      already_seen=false
+      for seen_root in "${mount_roots[@]}"; do
+        if [[ $seen_root == "$mount_root" ]]; then
+          already_seen=true
+          break
+        fi
+      done
+      if [[ $already_seen == false ]]; then
+        mount_roots+=("$mount_root")
+      fi
+    done
+  fi
+
+  group_line="$(getent group "$SHARE_GROUP" || true)"
+  members="${group_line##*:}"
+  IFS=',' read -r -a users <<< "$members"
+  for user in "${users[@]}"; do
+    [[ -n $user && $user != root ]] || continue
+    passwd_entry="$(getent passwd "$user" || true)"
+    [[ -n $passwd_entry ]] || continue
+    uid="$(cut -d: -f3 <<<"$passwd_entry")"
+    gid="$(cut -d: -f4 <<<"$passwd_entry")"
+    [[ -n $uid && $uid != 0 && -n $gid ]] || continue
+    for mount_root in "${mount_roots[@]}"; do
+      install_xdg_mount_trash_for_user "$mount_root" "$uid" "$gid"
+    done
   done
 }
 
