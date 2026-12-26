@@ -17,12 +17,44 @@ source "$SCRIPT_DIR/scripts/configure_shared_directory.sh"
 main() {
   local -a directories=()
   local directory
+  local with_monitoring=true
+  local enable_units=true
+  local explicit_owner=""
+  local slice_mode=false
+  local root_prefix="${SHARED_DIR_ROOT:-/}"
 
   while [[ $# -gt 0 ]]; do
     case $1 in
       -h|--help|-help)
         usage
         exit 0
+        ;;
+      --no-monitoring)
+        with_monitoring=false
+        ;;
+      --no-enable)
+        enable_units=false
+        ;;
+      --owner)
+        if [[ $# -lt 2 ]]; then
+          error '--owner requires a username'
+          usage >&2
+          exit 1
+        fi
+        explicit_owner=$2
+        shift
+        ;;
+      --root)
+        if [[ $# -lt 2 ]]; then
+          error '--root requires a directory path'
+          usage >&2
+          exit 1
+        fi
+        root_prefix=$2
+        shift
+        ;;
+      --slice)
+        slice_mode=true
         ;;
       --)
         shift
@@ -41,6 +73,16 @@ main() {
     shift
   done
 
+  if [[ $slice_mode == true ]]; then
+    normalize_shared_directory "$root_prefix" >/dev/null
+    trap report_failure EXIT
+    require_root
+    require_share_group
+    ensure_dependencies
+    configure_slice "$(normalize_shared_directory "$root_prefix")" "$with_monitoring" "$explicit_owner"
+    return 0
+  fi
+
   if [[ ${#directories[@]} -eq 0 ]]; then
     directories=("$DEFAULT_DIR")
   fi
@@ -55,7 +97,8 @@ main() {
   ensure_dependencies
 
   for directory in "${directories[@]}"; do
-    configure_shared_directory "$(normalize_shared_directory "$directory")"
+    configure_shared_directory "$(normalize_shared_directory "$directory")" \
+      "$with_monitoring" "$enable_units" "$explicit_owner"
   done
 }
 

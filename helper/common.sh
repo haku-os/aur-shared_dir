@@ -28,6 +28,11 @@ With no DIRECTORY, the installer configures /z.
 
 Options:
   -h, --help, -help  Show this help and exit.
+  --no-monitoring    Apply directory contract without installing systemd units.
+  --no-enable        Install monitoring scripts and units without enabling them.
+  --owner USER       Override directory owner (used for /opt/src or explicit targets).
+  --root DIR         Root prefix for --slice paths (default: /).
+  --slice            Create/repair all slice directories and install monitoring assets.
 
 DIRECTORY values must be absolute paths. Each directory receives mode 2770,
 ACLs for wheel, a permission watcher, and a 30-second backup timer.
@@ -36,7 +41,69 @@ Examples:
   sudo ./shared_dir
   sudo ./shared_dir /z
   sudo ./shared_dir /z /team-share
+  sudo ./shared_dir --no-monitoring /z/pixel-art
+  sudo ./shared_dir --slice
 EOF
+}
+
+is_mountpoint() {
+  local target_dir=$1
+
+  command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$target_dir" 2>/dev/null
+}
+
+service_name_for_dir() {
+  local target_dir=$1
+  local sanitized_name
+
+  sanitized_name="$(basename "$target_dir" | tr -c 'a-zA-Z0-9-' '-' | sed 's/^-*//;s/-*$//')"
+  printf '%s-perms\n' "${sanitized_name:-shared}"
+}
+
+watcher_exclude_regex() {
+  local target_dir=$1
+
+  case "$(basename "$target_dir")" in
+    z)
+      printf '%s\n' '(^|/)(\.git|\.atlas)(/|$)'
+      ;;
+    z-drive)
+      printf '%s\n' '(^|/)(\.git|\.atlas|cloud|\.sync-state)(/|$)'
+      ;;
+    *)
+      printf '%s\n' '(^|/)\.git(/|$)'
+      ;;
+  esac
+}
+
+resolve_directory_owner() {
+  local target_dir=$1
+  local explicit_owner=${2:-}
+  local current_owner
+
+  if [[ $target_dir == */opt/src ]]; then
+    if [[ -n $explicit_owner ]]; then
+      printf '%s\n' "$explicit_owner"
+      return 0
+    fi
+    if [[ -n ${BUILD_USER:-} ]]; then
+      printf '%s\n' "$BUILD_USER"
+      return 0
+    fi
+    if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+      printf '%s\n' "$SUDO_USER"
+      return 0
+    fi
+    if [[ -d $target_dir ]]; then
+      current_owner="$(stat -c '%U' "$target_dir" 2>/dev/null || true)"
+      if [[ -n $current_owner && $current_owner != root ]]; then
+        printf '%s\n' "$current_owner"
+        return 0
+      fi
+    fi
+  fi
+
+  printf '%s\n' 'root'
 }
 
 normalize_shared_directory() {
