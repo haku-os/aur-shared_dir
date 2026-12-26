@@ -229,6 +229,192 @@ configure_shared_directory() {
   ok 'Configuration completed successfully.'
 }
 
+clone_if_missing() {
+  local dest=$1
+  local url=$2
+  local branch=${3:-}
+  local tmp
+  local -a clone_cmd=(git clone)
+
+  if [[ -d $dest/.git ]]; then
+    info "Clone already present at $dest; leaving it in place."
+    return 0
+  fi
+
+  if [[ -n $branch ]]; then
+    clone_cmd+=(-b "$branch")
+  fi
+  clone_cmd+=("$url")
+
+  mkdir -p "$(dirname "$dest")"
+  if [[ -d $dest ]] && [[ -n $(find "$dest" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/shared_dir-clone.XXXXXX")"
+    "${clone_cmd[@]}" "$tmp/src"
+    mkdir -p "$dest"
+    cp -a "$tmp/src/.git" "$dest/.git"
+    tar -C "$tmp/src" --exclude .git -cf - . | tar -C "$dest" --skip-old-files -xf -
+    rm -rf "$tmp"
+  else
+    "${clone_cmd[@]}" "$dest"
+  fi
+}
+
+configure_slice_clones() {
+  local prefix=$1
+  local nvims="${prefix}/z/nvims"
+  local nyxuri="${prefix}/z/nyxuri"
+  local craft="${nvims}/dotfiles-craftzdog"
+
+  clone_if_missing "${prefix}/z/rf-dotfiles" \
+    'https://github.com/robert-flo/rf-dotfiles.git'
+  clone_if_missing "${prefix}/z/wallpaper-collection" \
+    'https://github.com/robert-flo/wallpaper-collection.git'
+  clone_if_missing "${prefix}/z/pj-omarchy" \
+    'https://github.com/robert-flo/pj-omarchy.git'
+  clone_if_missing "$nyxuri" \
+    'https://github.com/robert-flo/PJ-NIRI-fo-nyxuri.git' personal
+  git -C "$nyxuri" remote add upstream 'https://github.com/ech678/Nyxuri.git' 2>/dev/null || true
+  clone_if_missing "${prefix}/z/nyxuri-upstream" \
+    'https://github.com/ech678/Nyxuri.git'
+  clone_if_missing "${nvims}/rvim" \
+    'https://github.com/robert-flo/rvim.git'
+  clone_if_missing "$craft" \
+    'https://github.com/robert-flo/dotfiles-craftzdog.git' personal
+  git -C "$craft" remote add upstream 'https://github.com/craftzdog/dotfiles.git' 2>/dev/null || true
+  git -C "$craft" remote set-url --push upstream DISABLE 2>/dev/null || true
+  clone_if_missing "${nvims}/nvim2k" \
+    'https://github.com/2KAbhishek/nvim2k.git'
+}
+
+link_slice_home() {
+  local home=$1
+  local prefix=$2
+  local zdrive="${prefix}/z-drive"
+  local wall="${prefix}/z/wallpaper-collection"
+
+  ensure_symlink "${zdrive}/boveda" "${home}/_boveda"
+  ensure_symlink "${zdrive}/cloud" "${home}/Cloud"
+  ensure_symlink "${zdrive}/idalia" "${home}/Idalia"
+  ensure_symlink "${zdrive}/uploads-gracie" "${home}/Uploads-Gracie"
+  ensure_symlink "${zdrive}/vaughan" "${home}/Vaughan"
+  mkdir -p "${home}/Work"
+  ensure_symlink "${zdrive}/tries" "${home}/Work/tries"
+  mkdir -p "${home}/Android"
+  ensure_symlink "${prefix}/opt/android-sdk" "${home}/Android/Sdk"
+  mkdir -p "${home}/.local/share/clavis/wallpapers"
+  ensure_symlink "${wall}/video" "${home}/.local/share/clavis/wallpapers/video"
+  mkdir -p "${home}/Pictures/Wallpapers"
+  ensure_symlink "$wall" "${home}/Pictures/Wallpapers/collection"
+  ensure_symlink "${wall}/video" "${home}/Pictures/Wallpapers/video"
+  mkdir -p "${home}/.config/noctalia"
+  ensure_symlink "$wall" "${home}/.config/noctalia/wallpapers"
+}
+
+configure_slice_links() {
+  local prefix=$1
+  local nvims="${prefix}/z/nvims"
+  local craft="${nvims}/dotfiles-craftzdog"
+  local cvim_target="${craft}/dot_config/nvim"
+  local group_line
+  local members
+  local user
+  local home_dir
+  local uid
+  local -a users=()
+  local -a homes=("/etc/skel")
+
+  if [[ -d ${craft}/.config/nvim ]]; then
+    cvim_target="${craft}/.config/nvim"
+  fi
+
+  ensure_symlink "${prefix}/z/pj-omarchy/fo-omarchy" "${prefix}/z/fo-omarchy"
+  ensure_symlink "${prefix}/z/pj-omarchy/rf-fork-docs" "${prefix}/z/fork-docs"
+  ensure_symlink "${nvims}/rvim" "${nvims}/nvim"
+  ensure_symlink "${nvims}/nvim2k" "${nvims}/2kvim"
+  ensure_symlink "$cvim_target" "${nvims}/cvim"
+
+  group_line="$(getent group "$SHARE_GROUP" || true)"
+  members="${group_line##*:}"
+  IFS=',' read -r -a users <<< "$members"
+  for user in "${users[@]}"; do
+    [[ -n $user && $user != root ]] || continue
+    home_dir="$(getent passwd "$user" | cut -d: -f6 || true)"
+    uid="$(getent passwd "$user" | cut -d: -f3 || true)"
+    [[ $uid != 0 && -n $home_dir && $home_dir != / ]] || continue
+    mkdir -p "$home_dir"
+    homes+=("$home_dir")
+  done
+
+  for home_dir in "${homes[@]}"; do
+    link_slice_home "$home_dir" "$prefix"
+  done
+}
+
+install_slice_wrappers() {
+  local wrapper
+  local src="$SCRIPT_DIR/assets/nvim-wrappers"
+
+  for wrapper in nvim rvim cvim 2kvim craftvim; do
+    cp "$src/$wrapper" "/usr/local/bin/$wrapper"
+    chmod +x "/usr/local/bin/$wrapper"
+  done
+}
+
+install_android_environment() {
+  local src="$SCRIPT_DIR/assets/android"
+
+  mkdir -p "/etc/environment.d" "/etc/profile.d" "/etc/fish/conf.d"
+  cp "$src/10-android.conf" "/etc/environment.d/10-android.conf"
+  cp "$src/android.sh" "/etc/profile.d/android.sh"
+  cp "$src/android.fish" "/etc/fish/conf.d/android.fish"
+}
+
+configure_slice_safe_directories() {
+  local prefix=$1
+  local path
+  local -a paths=(
+    /z '/z/*'
+    /z-drive '/z-drive/*'
+    /zt '/zt/*'
+    /z-home-repos '/z-home-repos/*'
+    /opt/android-sdk '/opt/android-sdk/*'
+    /z/android-projects '/z/android-projects/*'
+    /opt/src '/opt/src/*'
+    /z/pj-omarchy '/z/pj-omarchy/*'
+    /z/nvims '/z/nvims/*'
+  )
+
+  for path in "${paths[@]}"; do
+    add_git_safe_directory "${prefix}${path}"
+  done
+}
+
+install_xdg_trash() {
+  local dir=$1
+
+  mkdir -p "$dir/.Trash"
+  chmod 3770 "$dir/.Trash"
+  setfacl -m g:"$SHARE_GROUP":rwx -m m::rwx "$dir/.Trash" 2>/dev/null || true
+  setfacl -d -m g:"$SHARE_GROUP":rwx -m m::rwx "$dir/.Trash" 2>/dev/null || true
+}
+
+configure_slice_trash() {
+  local prefix=$1
+  local rel_dir
+  local -a trash_roots=(
+    /z
+    /z-drive
+    /zt
+    /z-home-repos
+    /opt/android-sdk
+    /z/android-projects
+  )
+
+  for rel_dir in "${trash_roots[@]}"; do
+    install_xdg_trash "${prefix}${rel_dir}"
+  done
+}
+
 configure_slice() {
   local root_prefix=${1:-/}
   local with_monitoring=${2:-true}
@@ -288,6 +474,8 @@ configure_slice() {
     fi
   done
 
+  configure_slice_clones "$prefix"
+
   # Apply contract to existing third-party directories without creating them.
   local -a existing_only_directories=(
     /z/pj-omarchy
@@ -307,13 +495,19 @@ configure_slice() {
     while IFS= read -r -d '' child_dir; do
       child_name="$(basename "$child_dir")"
       case $child_name in
-        .git|.atlas|cloud|.sync-state|tries|vaughan|idalia|uploads-gracie|boveda)
+        .git|.atlas|.Trash|cloud|.sync-state|tries|vaughan|idalia|uploads-gracie|boveda)
           continue
           ;;
       esac
       apply_directory_contract "$child_dir"
     done < <(find "${prefix}/z-drive" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
   fi
+
+  configure_slice_links "$prefix"
+  install_slice_wrappers
+  install_android_environment
+  configure_slice_safe_directories "$prefix"
+  configure_slice_trash "$prefix"
 
   if [[ $with_monitoring == true ]]; then
     local -a monitored_units=(

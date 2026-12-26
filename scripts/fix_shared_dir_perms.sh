@@ -21,7 +21,7 @@ if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$SHARED_DIR" 2>/dev/n
 fi
 
 base_name="$(basename "$SHARED_DIR")"
-declare -a prune_expr=( -name '.git' )
+declare -a prune_expr=( -name '.git' -o -name '.Trash' -o -name '.Trash-*' )
 
 case $base_name in
   z)
