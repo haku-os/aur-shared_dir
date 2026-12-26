@@ -588,9 +588,9 @@ mkdir -p \
   "$slice_fs/z-drive/.sync-state" \
   "$slice_fs/z-drive/synchub-pull" \
   "$slice/home/testuser/.config/rclone" \
-  "$slice/etc/skel/.config/rclone"
+  "$slice_fs/etc/skel/.config/rclone"
 ln -sfn /etc/rclone/rclone.conf "$slice/home/testuser/.config/rclone/rclone.conf"
-ln -sfn /etc/rclone/rclone.conf "$slice/etc/skel/.config/rclone/rclone.conf"
+ln -sfn /etc/rclone/rclone.conf "$slice_fs/etc/skel/.config/rclone/rclone.conf"
 
 # Stub /z-drive/cloud as mounted so --slice skips touching it.
 cat > "$slice/bin/mountpoint" <<EOF
@@ -738,11 +738,13 @@ declare -A zdrive_links=(
 )
 for rel_link in "${!zdrive_links[@]}"; do
   require_symlink "$slice/home/testuser/$rel_link" "$slice_fs${zdrive_links[$rel_link]}"
-  require_symlink "$slice/etc/skel/$rel_link" "$slice_fs${zdrive_links[$rel_link]}"
+  require_symlink "$slice_fs/etc/skel/$rel_link" "$slice_fs${zdrive_links[$rel_link]}"
+  [[ ! -e $slice/etc/skel/$rel_link && ! -L $slice/etc/skel/$rel_link ]] || \
+    fail "--slice --root leaked $rel_link outside --root into host /etc/skel"
 done
 require_symlink "$slice/home/testuser/.local/share/clavis/wallpapers/video" \
   "$slice_fs/z/wallpaper-collection/video"
-require_symlink "$slice/etc/skel/.local/share/clavis/wallpapers/video" \
+require_symlink "$slice_fs/etc/skel/.local/share/clavis/wallpapers/video" \
   "$slice_fs/z/wallpaper-collection/video"
 require_symlink "$slice_fs/z/fo-omarchy" "$slice_fs/z/pj-omarchy/fo-omarchy"
 require_symlink "$slice_fs/z/fork-docs" "$slice_fs/z/pj-omarchy/rf-fork-docs"
@@ -751,42 +753,46 @@ require_symlink "$slice_fs/z/nvims/2kvim" "$slice_fs/z/nvims/nvim2k"
 require_symlink "$slice_fs/z/nvims/cvim" \
   "$slice_fs/z/nvims/dotfiles-craftzdog/dot_config/nvim"
 
-# chezmoi rclone links stay untouched.
+# chezmoi/synchub rclone links stay untouched.
 require_symlink "$slice/home/testuser/.config/rclone/rclone.conf" \
   /etc/rclone/rclone.conf
-require_symlink "$slice/etc/skel/.config/rclone/rclone.conf" \
+require_symlink "$slice_fs/etc/skel/.config/rclone/rclone.conf" \
   /etc/rclone/rclone.conf
 
-# Neovim wrappers land in /usr/local/bin.
+# Neovim wrappers land under --root /usr/local/bin without leaking to host.
 for wrapper in nvim rvim cvim 2kvim craftvim; do
-  require_file "$slice/usr/local/bin/$wrapper"
-  grep -Fq 'XDG_CONFIG_DIRS="/z/nvims:' "$slice/usr/local/bin/$wrapper" || \
+  require_file "$slice_fs/usr/local/bin/$wrapper"
+  [[ ! -e $slice/usr/local/bin/$wrapper ]] || \
+    fail "--slice --root leaked wrapper $wrapper outside --root"
+  grep -Fq 'XDG_CONFIG_DIRS="/z/nvims:' "$slice_fs/usr/local/bin/$wrapper" || \
     fail "wrapper $wrapper missing XDG_CONFIG_DIRS=/z/nvims"
 done
-grep -Fq 'NVIM_APPNAME="${NVIM_APPNAME:-rvim}"' "$slice/usr/local/bin/nvim" || \
+grep -Fq 'NVIM_APPNAME="${NVIM_APPNAME:-rvim}"' "$slice_fs/usr/local/bin/nvim" || \
   fail 'nvim wrapper is not the default rvim wrapper'
-grep -Fq 'NVIM_APPNAME="rvim"' "$slice/usr/local/bin/rvim" || \
+grep -Fq 'NVIM_APPNAME="rvim"' "$slice_fs/usr/local/bin/rvim" || \
   fail 'rvim wrapper missing NVIM_APPNAME'
-grep -Fq 'NVIM_APPNAME="cvim"' "$slice/usr/local/bin/cvim" || \
+grep -Fq 'NVIM_APPNAME="cvim"' "$slice_fs/usr/local/bin/cvim" || \
   fail 'cvim wrapper missing NVIM_APPNAME'
-grep -Fq 'NVIM_APPNAME="2kvim"' "$slice/usr/local/bin/2kvim" || \
+grep -Fq 'NVIM_APPNAME="2kvim"' "$slice_fs/usr/local/bin/2kvim" || \
   fail '2kvim wrapper missing NVIM_APPNAME'
-grep -Fq 'NVIM_APPNAME="cvim"' "$slice/usr/local/bin/craftvim" || \
+grep -Fq 'NVIM_APPNAME="cvim"' "$slice_fs/usr/local/bin/craftvim" || \
   fail 'craftvim wrapper missing NVIM_APPNAME'
 
-# Android environment.
-require_file "$slice/etc/environment.d/10-android.conf"
-require_file "$slice/etc/profile.d/android.sh"
-require_file "$slice/etc/fish/conf.d/android.fish"
-grep -Fq 'ANDROID_HOME=/opt/android-sdk' "$slice/etc/environment.d/10-android.conf" || \
+# Android environment lands under --root without leaking to host.
+require_file "$slice_fs/etc/environment.d/10-android.conf"
+require_file "$slice_fs/etc/profile.d/android.sh"
+require_file "$slice_fs/etc/fish/conf.d/android.fish"
+[[ ! -e $slice/etc/environment.d/10-android.conf ]] || \
+  fail '--slice --root leaked 10-android.conf outside --root'
+grep -Fq 'ANDROID_HOME=/opt/android-sdk' "$slice_fs/etc/environment.d/10-android.conf" || \
   fail 'ANDROID_HOME missing from environment.d'
 grep -Fq 'ANDROID_PROJECTS_DIR=/z/android-projects' \
-  "$slice/etc/environment.d/10-android.conf" || \
+  "$slice_fs/etc/environment.d/10-android.conf" || \
   fail 'ANDROID_PROJECTS_DIR missing from environment.d'
-grep -Fq 'ANDROID_HOME="/opt/android-sdk"' "$slice/etc/profile.d/android.sh" || \
+grep -Fq 'ANDROID_HOME="/opt/android-sdk"' "$slice_fs/etc/profile.d/android.sh" || \
   fail 'ANDROID_HOME missing from profile.d'
 grep -Fq 'ANDROID_PROJECTS_DIR="/z/android-projects"' \
-  "$slice/etc/profile.d/android.sh" || \
+  "$slice_fs/etc/profile.d/android.sh" || \
   fail 'ANDROID_PROJECTS_DIR missing from profile.d'
 
 # git safe.directory for the shared roots.
