@@ -381,6 +381,16 @@ configure_slice_links() {
     gid="$(cut -d: -f4 <<<"$passwd_entry")"
     home_dir="$(cut -d: -f6 <<<"$passwd_entry")"
     [[ $uid != 0 && -n $home_dir && $home_dir != / ]] || continue
+    # Keep host /home paths inside the --root sandbox. Fixture homes already
+    # live under the test tree and stay as getent reported them.
+    if [[ -n $prefix ]]; then
+      case $home_dir in
+        "$prefix"|"$prefix"/*) ;;
+        /home/*|/root)
+          home_dir="${prefix}${home_dir}"
+          ;;
+      esac
+    fi
     mkdir -p "$home_dir"
     link_slice_home "$home_dir" "$prefix" "${uid}:${gid}"
   done

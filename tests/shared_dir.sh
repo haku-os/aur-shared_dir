@@ -825,4 +825,97 @@ for owned_rel in Work Android .config/noctalia Pictures/Wallpapers .local/share/
     fail "--slice did not chown -h $owned_rel to 1000:1000"
 done
 
+# ── Slice links: empty dir, occupied dir, retargeted symlink, --root homes ─
+links="$TEST_ROOT/links"
+links_log="$TEST_ROOT/links.log"
+: > "$links_log"
+build_fixture "$links" "$links_log"
+links_fs="$links/fs"
+empty_home="$links/home/testuser"
+full_home="$links/home/fulluser"
+relink_home="$links/home/relinkuser"
+file_home="$links/home/fileuser"
+full_tries="$full_home/Work/tries"
+file_tries="$file_home/Work/tries"
+omarchy_host_existed=0
+[[ -e /home/omarchy ]] && omarchy_host_existed=1
+
+mkdir -p \
+  "$empty_home/Work/tries" \
+  "$full_tries" \
+  "$relink_home/Work" \
+  "$file_home/Work" \
+  "$links_fs/home/omarchy/Work/tries"
+printf 'keep-me\n' > "$full_tries/note.txt"
+ln -sfn /wrong-tries-target "$relink_home/Work/tries"
+printf 'not-a-link\n' > "$file_tries"
+
+cat > "$links/bin/getent" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == group && \${2:-} == wheel ]]; then
+  printf 'wheel:x:10:root,testuser,fulluser,relinkuser,fileuser,omarchy\\n'
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == testuser ]]; then
+  printf 'testuser:x:1000:1000:Test:%s:/bin/bash\\n' "$empty_home"
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == fulluser ]]; then
+  printf 'fulluser:x:1002:1002:Full:%s:/bin/bash\\n' "$full_home"
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == relinkuser ]]; then
+  printf 'relinkuser:x:1003:1003:Relink:%s:/bin/bash\\n' "$relink_home"
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == fileuser ]]; then
+  printf 'fileuser:x:1004:1004:File:%s:/bin/bash\\n' "$file_home"
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == omarchy ]]; then
+  printf 'omarchy:x:1001:1001:Omarchy:/home/omarchy:/bin/bash\\n'
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == root ]]; then
+  printf 'root:x:0:0:root:%s:/bin/bash\\n' "$links/root"
+  exit 0
+fi
+exit 2
+EOF
+chmod +x "$links/bin/getent"
+cat > "$links/bin/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$links/bin/mountpoint"
+
+run_with_path "$links" "$TEST_ROOT/links.out" \
+  --slice --no-monitoring --root "$links_fs" || \
+  fail "--slice link replacement failed: $(cat "$TEST_ROOT/links.out")"
+
+require_symlink "$empty_home/Work/tries" "$links_fs/z-drive/tries"
+require_symlink "$relink_home/Work/tries" "$links_fs/z-drive/tries"
+require_symlink "$links_fs/home/omarchy/Work/tries" "$links_fs/z-drive/tries"
+require_symlink "$links_fs/etc/skel/Work/tries" "$links_fs/z-drive/tries"
+
+[[ -d $full_tries && ! -L $full_tries ]] || \
+  fail '--slice replaced a non-empty Work/tries directory'
+[[ "$(cat "$full_tries/note.txt")" == "keep-me" ]] || \
+  fail '--slice mutated contents of a non-empty Work/tries directory'
+require_output "$TEST_ROOT/links.out" \
+  "Not replacing existing path $full_tries with a symlink."
+
+[[ -f $file_tries && ! -L $file_tries ]] || \
+  fail '--slice replaced a non-symlink Work/tries file'
+[[ "$(cat "$file_tries")" == "not-a-link" ]] || \
+  fail '--slice mutated a non-symlink Work/tries file'
+require_output "$TEST_ROOT/links.out" \
+  "Not replacing existing path $file_tries with a symlink."
+
+[[ ! -e $links/etc/skel/Work/tries && ! -L $links/etc/skel/Work/tries ]] || \
+  fail '--slice --root leaked Work/tries into host /etc/skel'
+if ((omarchy_host_existed == 0)); then
+  [[ ! -e /home/omarchy ]] || fail '--slice --root wrote host /home/omarchy'
+fi
+
 printf 'PASS: shared_dir smoke contract\n'

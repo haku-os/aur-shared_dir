@@ -78,6 +78,13 @@ watcher_exclude_regex() {
   esac
 }
 
+is_empty_directory() {
+  local path=$1
+
+  [[ -d $path ]] && [[ ! -L $path ]] &&
+    [[ -z $(find "$path" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]
+}
+
 ensure_symlink() {
   local target=$1
   local link=$2
@@ -93,6 +100,11 @@ ensure_symlink() {
   if [[ -L $link ]]; then
     current="$(readlink "$link")"
     if [[ $current == "$target" ]]; then
+      return 0
+    fi
+  elif is_empty_directory "$link"; then
+    if ! rmdir "$link"; then
+      warn "Not replacing existing path $link with a symlink."
       return 0
     fi
   elif [[ -e $link ]]; then
