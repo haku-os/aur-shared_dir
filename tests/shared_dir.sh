@@ -44,6 +44,7 @@ build_fixture() {
   cp "$SHARED_DIR_SRC" "$fixture/shared_dir"
   cp -R "$ROOT_DIR/helper" "$fixture/helper"
   cp -R "$ROOT_DIR/scripts" "$fixture/scripts"
+  [[ -d "$ROOT_DIR/systemd" ]] && cp -R "$ROOT_DIR/systemd" "$fixture/systemd"
   # Host smoke tests are not root. Open the EUID guard and redirect only the
   # absolute install destinations the product writes, without rewriting paths
   # that already point inside the fixture.
@@ -313,5 +314,284 @@ grep -Fq "SHARED_DIR=\"$first_dir\"" "$multi/usr/local/bin/first-share-perms_wat
   fail 'first watcher does not retain its target directory'
 grep -Fq "SHARED_DIR=\"$second_dir\"" "$multi/usr/local/bin/second-share-perms_watcher.sh" || \
   fail 'second watcher does not retain its target directory'
+
+# ── Contract: never 2775, --no-monitoring, repair & inheritance ─
+check_paths=("$SHARED_DIR_SRC" "$ROOT_DIR/helper" "$ROOT_DIR/scripts")
+[[ -d "$ROOT_DIR/systemd" ]] && check_paths+=("$ROOT_DIR/systemd")
+if grep -rn '2775' "${check_paths[@]}" >/dev/null 2>&1; then
+  fail 'product must never use mode 2775'
+fi
+
+nomon="$TEST_ROOT/nomon"
+nomon_log="$TEST_ROOT/nomon.log"
+: > "$nomon_log"
+build_fixture "$nomon" "$nomon_log"
+nomon_dir="$nomon/var/pixel-art"
+
+run_with_path "$nomon" "$TEST_ROOT/nomon.out" --no-monitoring "$nomon_dir" || \
+  fail "no-monitoring create failed: $(cat "$TEST_ROOT/nomon.out")"
+[[ -d $nomon_dir ]] || fail '--no-monitoring did not create target directory'
+grep -Fq "chown root:wheel $nomon_dir" "$nomon_log" || \
+  fail '--no-monitoring did not set root:wheel owner'
+grep -Fq "chmod 2770 $nomon_dir" "$nomon_log" || \
+  fail '--no-monitoring did not set mode 2770'
+grep -Fq "setfacl -m g:wheel:rwx -m m::rwx $nomon_dir" "$nomon_log" || \
+  fail '--no-monitoring did not set access ACL'
+grep -Fq "setfacl -d -m g:wheel:rwx -m m::rwx $nomon_dir" "$nomon_log" || \
+  fail '--no-monitoring did not set default ACL'
+[[ ! -e $nomon/etc/systemd/system/pixel-art-perms.service ]] || \
+  fail '--no-monitoring unexpectedly installed a systemd service'
+[[ ! -e $nomon/usr/local/bin/pixel-art-perms_watcher.sh ]] || \
+  fail '--no-monitoring unexpectedly installed a watcher'
+grep -Fq 'systemctl' "$nomon_log" && fail '--no-monitoring invoked systemctl' || true
+
+if command -v setfacl >/dev/null && command -v getfacl >/dev/null; then
+  real_path="/usr/bin:/bin"
+  test_group="$(id -gn)"
+  inherit_root="$TEST_ROOT/inherit"
+  mkdir -p "$inherit_root/clone/.git"
+  printf 'keep-me\n' > "$inherit_root/clone/README.md"
+  printf 'ref: refs/heads/main\n' > "$inherit_root/clone/.git/HEAD"
+  chmod 2775 "$inherit_root"
+  chmod 0755 "$inherit_root/clone"
+  chmod 0644 "$inherit_root/clone/README.md"
+  chmod 0600 "$inherit_root/clone/.git/HEAD"
+
+  PATH="$real_path" "$fix_script" "$inherit_root" "$test_group"
+  [[ "$(PATH="$real_path" stat -c %a "$inherit_root")" == "2770" ]] || \
+    fail "fix script did not strip 2775 to 2770 (got $(PATH="$real_path" stat -c %a "$inherit_root"))"
+  [[ "$(cat "$inherit_root/clone/README.md")" == "keep-me" ]] || \
+    fail 'fix script altered existing clone content'
+  [[ "$(PATH="$real_path" stat -c %a "$inherit_root/clone/.git/HEAD")" == "600" ]] || \
+    fail 'fix script mutated .git internals'
+
+  # A brand new file inside the repaired directory inherits group and ACL.
+  printf 'fresh\n' > "$inherit_root/new-file.txt"
+  [[ "$(PATH="$real_path" stat -c %G "$inherit_root/new-file.txt")" == "$test_group" ]] || \
+    fail 'new file did not inherit group'
+  PATH="$real_path" getfacl -p "$inherit_root/new-file.txt" | grep -q "^group:${test_group}:rwx" || \
+    fail 'new file did not inherit group ACL'
+fi
+
+# ── Mountpoints are never touched; /z-drive/cloud only if not mounted ─
+mp="$TEST_ROOT/mountpoint"
+mp_log="$TEST_ROOT/mountpoint.log"
+: > "$mp_log"
+build_fixture "$mp" "$mp_log"
+mounted_cloud="$mp/var/z-drive/cloud"
+unmounted_cloud="$mp/var/z-drive-unmounted/cloud"
+mkdir -p "$mounted_cloud"
+cat > "$mp/bin/mountpoint" <<EOF
+#!/usr/bin/env bash
+[[ \${2:-} == "$mounted_cloud" ]] && exit 0
+exit 1
+EOF
+chmod +x "$mp/bin/mountpoint"
+
+run_with_path "$mp" "$TEST_ROOT/mp-mounted.out" --no-monitoring "$mounted_cloud" || \
+  fail "mountpoint skip failed: $(cat "$TEST_ROOT/mp-mounted.out")"
+grep -Fq "$mounted_cloud" "$mp_log" && fail 'installer mutated a mountpoint' || true
+
+run_with_path "$mp" "$TEST_ROOT/mp-unmounted.out" --no-monitoring "$unmounted_cloud" || \
+  fail "unmounted cloud failed: $(cat "$TEST_ROOT/mp-unmounted.out")"
+[[ -d $unmounted_cloud ]] || fail 'unmounted /z-drive/cloud was not created'
+grep -Fq "chmod 2770 $unmounted_cloud" "$mp_log" || \
+  fail 'unmounted /z-drive/cloud did not receive mode 2770'
+
+# ── Workstation exclusions on /z, /z-drive, and other roots ────
+if command -v setfacl >/dev/null && command -v getfacl >/dev/null; then
+  real_path="/usr/bin:/bin"
+  test_group="$(id -gn)"
+
+  excl_z="$TEST_ROOT/excl/z"
+  mkdir -p "$excl_z/.git" "$excl_z/.atlas" "$excl_z/work"
+  printf 'g\n' > "$excl_z/.git/config"
+  printf 'a\n' > "$excl_z/.atlas/state"
+  printf 'w\n' > "$excl_z/work/note.txt"
+  chmod 0600 "$excl_z/.git/config" "$excl_z/.atlas/state" "$excl_z/work/note.txt"
+  setfacl -m g:"$test_group":rwx -m m::r-x "$excl_z/work/note.txt"
+
+  PATH="$real_path" "$ROOT_DIR/scripts/fix_shared_dir_perms.sh" "$excl_z" "$test_group"
+  [[ "$(PATH="$real_path" stat -c %a "$excl_z/.git/config")" == "600" ]] || \
+    fail '/z repair touched .git exclusion'
+  [[ "$(PATH="$real_path" stat -c %a "$excl_z/.atlas/state")" == "600" ]] || \
+    fail '/z repair touched .atlas exclusion'
+  PATH="$real_path" getfacl -p "$excl_z/work/note.txt" | grep -qx 'mask::rwx' || \
+    fail '/z repair did not fix non-excluded file'
+
+  excl_zd="$TEST_ROOT/excl/z-drive"
+  mkdir -p "$excl_zd/.git" "$excl_zd/.atlas" "$excl_zd/cloud" "$excl_zd/.sync-state" "$excl_zd/tries"
+  printf 'g\n' > "$excl_zd/.git/config"
+  printf 'a\n' > "$excl_zd/.atlas/state"
+  printf 'c\n' > "$excl_zd/cloud/remote.txt"
+  printf 's\n' > "$excl_zd/.sync-state/db"
+  printf 't\n' > "$excl_zd/tries/doc.txt"
+  chmod 0600 \
+    "$excl_zd/.git/config" \
+    "$excl_zd/.atlas/state" \
+    "$excl_zd/cloud/remote.txt" \
+    "$excl_zd/.sync-state/db" \
+    "$excl_zd/tries/doc.txt"
+
+  PATH="$real_path" "$ROOT_DIR/scripts/fix_shared_dir_perms.sh" "$excl_zd" "$test_group"
+  [[ "$(PATH="$real_path" stat -c %a "$excl_zd/.git/config")" == "600" ]] || \
+    fail '/z-drive repair touched .git exclusion'
+  [[ "$(PATH="$real_path" stat -c %a "$excl_zd/.atlas/state")" == "600" ]] || \
+    fail '/z-drive repair touched .atlas exclusion'
+  [[ "$(PATH="$real_path" stat -c %a "$excl_zd/cloud/remote.txt")" == "600" ]] || \
+    fail '/z-drive repair touched cloud exclusion'
+  [[ "$(PATH="$real_path" stat -c %a "$excl_zd/.sync-state/db")" == "600" ]] || \
+    fail '/z-drive repair touched .sync-state exclusion'
+  PATH="$real_path" getfacl -p "$excl_zd/tries/doc.txt" | grep -qx 'mask::rwx' || \
+    fail '/z-drive repair did not fix non-excluded file'
+fi
+
+# ── /opt/src owner exception & /z/pj-omarchy recursive ACL repair ─
+optsrc="$TEST_ROOT/optsrc"
+optsrc_log="$TEST_ROOT/optsrc.log"
+: > "$optsrc_log"
+build_fixture "$optsrc" "$optsrc_log"
+
+run_with_path "$optsrc" "$TEST_ROOT/optsrc-flag.out" --no-monitoring --owner niri "$optsrc/opt/src" || \
+  fail "/opt/src --owner failed: $(cat "$TEST_ROOT/optsrc-flag.out")"
+grep -Fq "chown niri:wheel $optsrc/opt/src" "$optsrc_log" || \
+  fail '/opt/src did not keep --owner niri:wheel'
+grep -Fq "chmod 2770 $optsrc/opt/src" "$optsrc_log" || \
+  fail '/opt/src did not get mode 2770'
+
+: > "$optsrc_log"
+env PATH="$optsrc/bin:/usr/bin:/bin" BUILD_USER=clavisbuilder \
+  bash "$optsrc/shared_dir" --no-monitoring "$optsrc/env-build/opt/src" > "$TEST_ROOT/optsrc-build.out" 2>&1 || \
+  fail "/opt/src BUILD_USER failed: $(cat "$TEST_ROOT/optsrc-build.out")"
+grep -Fq "chown clavisbuilder:wheel $optsrc/env-build/opt/src" "$optsrc_log" || \
+  fail '/opt/src did not honor BUILD_USER'
+
+: > "$optsrc_log"
+env PATH="$optsrc/bin:/usr/bin:/bin" SUDO_USER=roberto \
+  bash "$optsrc/shared_dir" --no-monitoring "$optsrc/env-sudo/opt/src" > "$TEST_ROOT/optsrc-sudo.out" 2>&1 || \
+  fail "/opt/src SUDO_USER failed: $(cat "$TEST_ROOT/optsrc-sudo.out")"
+grep -Fq "chown roberto:wheel $optsrc/env-sudo/opt/src" "$optsrc_log" || \
+  fail '/opt/src did not honor SUDO_USER'
+
+if command -v setfacl >/dev/null && command -v getfacl >/dev/null; then
+  real_path="/usr/bin:/bin"
+  test_group="$(id -gn)"
+  omarchy_root="$TEST_ROOT/omarchy/z/pj-omarchy"
+  mkdir -p "$omarchy_root/fo-omarchy/nested" "$omarchy_root/fo-omarchy/.git"
+  printf 'code\n' > "$omarchy_root/fo-omarchy/nested/app.sh"
+  printf 'ref: refs/heads/main\n' > "$omarchy_root/fo-omarchy/.git/HEAD"
+  chmod 0700 "$omarchy_root/fo-omarchy/nested"
+  chmod 0600 "$omarchy_root/fo-omarchy/nested/app.sh" "$omarchy_root/fo-omarchy/.git/HEAD"
+  setfacl -m g:"$test_group":rwx -m m::r-x "$omarchy_root/fo-omarchy/nested/app.sh"
+
+  PATH="$real_path" "$ROOT_DIR/scripts/fix_shared_dir_perms.sh" "$omarchy_root" "$test_group"
+  PATH="$real_path" getfacl -p "$omarchy_root/fo-omarchy/nested/app.sh" | grep -qx 'mask::rwx' || \
+    fail '/z/pj-omarchy recursive repair did not fix nested file ACL mask'
+  PATH="$real_path" getfacl -p "$omarchy_root/fo-omarchy/nested" | grep -qx 'default:mask::rwx' || \
+    fail '/z/pj-omarchy recursive repair did not fix nested dir default ACL'
+  [[ "$(PATH="$real_path" stat -c %a "$omarchy_root/fo-omarchy/nested")" == 2* ]] || \
+    fail '/z/pj-omarchy recursive repair did not set setgid on nested dir'
+  [[ "$(PATH="$real_path" stat -c %a "$omarchy_root/fo-omarchy/.git/HEAD")" == "600" ]] || \
+    fail '/z/pj-omarchy recursive repair mutated .git internals'
+fi
+
+# ── Full slice (--slice) and continuous repair assets ──────────
+slice="$TEST_ROOT/slice"
+slice_log="$TEST_ROOT/slice.log"
+: > "$slice_log"
+build_fixture "$slice" "$slice_log"
+slice_fs="$slice/fs"
+mkdir -p \
+  "$slice_fs/z-drive/cloud" \
+  "$slice_fs/z/pj-omarchy/fo-omarchy" \
+  "$slice_fs/z/wallpaper-collection/video_originals" \
+  "$slice_fs/z-drive/.sync-state" \
+  "$slice_fs/z-drive/synchub-pull"
+
+# Stub /z-drive/cloud as mounted so --slice skips touching it.
+cat > "$slice/bin/mountpoint" <<EOF
+#!/usr/bin/env bash
+[[ \${2:-} == "$slice_fs/z-drive/cloud" ]] && exit 0
+exit 1
+EOF
+chmod +x "$slice/bin/mountpoint"
+
+run_with_path "$slice" "$TEST_ROOT/slice.out" --slice --root "$slice_fs" --owner niri || \
+  fail "--slice failed: $(cat "$TEST_ROOT/slice.out")"
+
+slice_dirs=(
+  /z /z/nvims /z/wallpaper-collection /z/android-projects
+  /z-home-repos /zt /z-drive /z-drive/tries /z-drive/vaughan
+  /z-drive/idalia /z-drive/uploads-gracie /z-drive/boveda /opt/android-sdk
+  /z/pixel-art /z/kaku-board /z/kaku-board-sync /z/vaults /z/appimages
+  /z/sincronizacion-backup /z/haku-subq-setup /z/repos /z/bare
+  /z/PJ-NIRI-rf-omarchy-workstation /z/wallpaper-collection/favorites
+  /z-home-repos/.bare /z-home-repos/repos /zt/.tmp /zt/subq-setup
+  /zt/yt-downloads /opt/src
+)
+for rel_dir in "${slice_dirs[@]}"; do
+  [[ -d "$slice_fs$rel_dir" ]] || fail "--slice did not create $rel_dir"
+  grep -Fq "chmod 2770 $slice_fs$rel_dir" "$slice_log" || \
+    fail "--slice did not apply 2770 to $rel_dir"
+done
+grep -Fq "chown niri:wheel $slice_fs/opt/src" "$slice_log" || \
+  fail '--slice did not apply owner exception to /opt/src'
+grep -Fq "$slice_fs/z-drive/cloud" "$slice_log" && \
+  fail '--slice mutated mounted /z-drive/cloud' || true
+
+# When /z-drive/cloud is NOT a mountpoint, --slice creates it with the contract.
+slice_unmounted="$TEST_ROOT/slice-unmounted"
+slice_unmounted_log="$TEST_ROOT/slice-unmounted.log"
+: > "$slice_unmounted_log"
+build_fixture "$slice_unmounted" "$slice_unmounted_log"
+cat > "$slice_unmounted/bin/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$slice_unmounted/bin/mountpoint"
+
+run_with_path "$slice_unmounted" "$TEST_ROOT/slice-unmounted.out" \
+  --slice --no-monitoring --root "$slice_unmounted/fs" --owner niri || \
+  fail "--slice (unmounted cloud) failed: $(cat "$TEST_ROOT/slice-unmounted.out")"
+[[ -d "$slice_unmounted/fs/z-drive/cloud" ]] || \
+  fail '--slice did not create unmounted /z-drive/cloud'
+grep -Fq "chmod 2770 $slice_unmounted/fs/z-drive/cloud" "$slice_unmounted_log" || \
+  fail '--slice did not apply 2770 to unmounted /z-drive/cloud'
+
+# Existing third-party folders receive the contract too.
+for extra_dir in \
+  /z/pj-omarchy \
+  /z/wallpaper-collection/video_originals \
+  /z-drive/.sync-state \
+  /z-drive/synchub-pull; do
+  grep -Fq "chmod 2770 $slice_fs$extra_dir" "$slice_log" || \
+    fail "--slice did not apply contract to existing $extra_dir"
+done
+
+# Continuous repair units are installed by --slice without forcing enablement.
+for unit in z-perms z-drive-perms z-home-repos-perms zt-perms android-projects-perms android-sdk-perms; do
+  require_file "$slice/usr/local/bin/${unit}_watcher.sh"
+  require_file "$slice/etc/systemd/system/${unit}.service"
+  require_file "$slice/etc/systemd/system/${unit}.timer"
+done
+require_file "$slice/usr/local/bin/fix_shared_dir_perms.sh"
+grep -Fq 'systemctl enable' "$slice_log" && \
+  fail '--slice must not decide unit enablement on the machine' || true
+
+# Product repo ships the continuous repair assets directly for packaging.
+require_file "$ROOT_DIR/scripts/fix_shared_dir_perms.sh"
+for unit in z-perms z-drive-perms z-home-repos-perms zt-perms android-projects-perms android-sdk-perms; do
+  require_file "$ROOT_DIR/scripts/${unit}_watcher.sh"
+  require_file "$ROOT_DIR/systemd/${unit}.service"
+  require_file "$ROOT_DIR/systemd/${unit}.timer"
+  grep -Fq "ExecStart=/usr/local/bin/${unit}_watcher.sh" "$ROOT_DIR/systemd/${unit}.service" || \
+    fail "systemd/${unit}.service does not point to its watcher"
+  grep -Fq 'OnUnitActiveSec=30s' "$ROOT_DIR/systemd/${unit}.timer" || \
+    fail "systemd/${unit}.timer missing 30s interval"
+done
+grep -Fq '(\.git|\.atlas)' "$ROOT_DIR/scripts/z-perms_watcher.sh" || \
+  fail 'z-perms_watcher.sh missing workstation exclusions'
+grep -Fq '(\.git|\.atlas|cloud|\.sync-state)' "$ROOT_DIR/scripts/z-drive-perms_watcher.sh" || \
+  fail 'z-drive-perms_watcher.sh missing workstation exclusions'
 
 printf 'PASS: shared_dir smoke contract\n'

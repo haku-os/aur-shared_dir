@@ -21,8 +21,10 @@ shared directory, applies permissions, and installs monitoring.
 _Avoid_: fix script, watcher
 
 **Fix script**:
-The generated helper installed at `/usr/local/bin/fix_shared_dir_perms.sh` that
-repairs group ownership and mode bits under the shared directory.
+The repair helper (`scripts/fix_shared_dir_perms.sh`, installed at
+`/usr/local/bin/fix_shared_dir_perms.sh`) that repairs group ownership, mode
+`2770`, and ACLs under a shared directory while skipping mountpoints and
+excluded subtrees.
 _Avoid_: installer, systemd unit
 
 **Permission watcher**:
