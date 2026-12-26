@@ -367,7 +367,8 @@ configure_slice_links() {
   ensure_symlink "${nvims}/nvim2k" "${nvims}/2kvim"
   ensure_symlink "$cvim_target" "${nvims}/cvim"
 
-  link_slice_home "/etc/skel" "$prefix" ""
+  mkdir -p "${prefix}/etc/skel"
+  link_slice_home "${prefix}/etc/skel" "$prefix" ""
 
   group_line="$(getent group "$SHARE_GROUP" || true)"
   members="${group_line##*:}"
@@ -386,22 +387,26 @@ configure_slice_links() {
 }
 
 install_slice_wrappers() {
+  local prefix=${1:-}
   local wrapper
   local src="$SCRIPT_DIR/assets/nvim-wrappers"
+  local bin_dir="${prefix}/usr/local/bin"
 
+  mkdir -p "$bin_dir"
   for wrapper in nvim rvim cvim 2kvim craftvim; do
-    cp "$src/$wrapper" "/usr/local/bin/$wrapper"
-    chmod +x "/usr/local/bin/$wrapper"
+    cp "$src/$wrapper" "${bin_dir}/${wrapper}"
+    chmod +x "${bin_dir}/${wrapper}"
   done
 }
 
 install_android_environment() {
+  local prefix=${1:-}
   local src="$SCRIPT_DIR/assets/android"
 
-  mkdir -p "/etc/environment.d" "/etc/profile.d" "/etc/fish/conf.d"
-  cp "$src/10-android.conf" "/etc/environment.d/10-android.conf"
-  cp "$src/android.sh" "/etc/profile.d/android.sh"
-  cp "$src/android.fish" "/etc/fish/conf.d/android.fish"
+  mkdir -p "${prefix}/etc/environment.d" "${prefix}/etc/profile.d" "${prefix}/etc/fish/conf.d"
+  cp "$src/10-android.conf" "${prefix}/etc/environment.d/10-android.conf"
+  cp "$src/android.sh" "${prefix}/etc/profile.d/android.sh"
+  cp "$src/android.fish" "${prefix}/etc/fish/conf.d/android.fish"
 }
 
 configure_slice_safe_directories() {
@@ -603,8 +608,8 @@ configure_slice() {
   fi
 
   configure_slice_links "$prefix"
-  install_slice_wrappers
-  install_android_environment
+  install_slice_wrappers "$prefix"
+  install_android_environment "$prefix"
   configure_slice_safe_directories "$prefix"
   configure_slice_trash "$prefix"
 
