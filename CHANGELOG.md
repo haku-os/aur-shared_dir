@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- feat: ✨ Clone slice repos and deliver links from --slice ([#12](https://github.com/haku-os/aur-shared_dir/pull/12)). <!-- changelog-pr:12 -->
+
+
 ## [0.3.0] - 2026-10-18
 
 ### Changed

@@ -28,6 +28,16 @@ require_file() {
   [[ -f $1 ]] || fail "missing file: $1"
 }
 
+require_symlink() {
+  local link=$1
+  local want=$2
+  local got
+
+  [[ -L $link ]] || fail "missing symlink: $link"
+  got="$(readlink "$link")"
+  [[ $got == "$want" ]] || fail "symlink $link -> $got (want $want)"
+}
+
 # Fixture copy of the installer and its modules plus PATH stubs for privileged
 # side effects. The product files on disk are never modified.
 build_fixture() {
@@ -39,12 +49,14 @@ build_fixture() {
     "$fixture/usr/local/bin" \
     "$fixture/etc/systemd/system" \
     "$fixture/tmp" \
-    "$fixture/var"
+    "$fixture/var" \
+    "$fixture/home/testuser"
 
   cp "$SHARED_DIR_SRC" "$fixture/shared_dir"
   cp -R "$ROOT_DIR/helper" "$fixture/helper"
   cp -R "$ROOT_DIR/scripts" "$fixture/scripts"
   [[ -d "$ROOT_DIR/systemd" ]] && cp -R "$ROOT_DIR/systemd" "$fixture/systemd"
+  [[ -d "$ROOT_DIR/assets" ]] && cp -R "$ROOT_DIR/assets" "$fixture/assets"
   # Host smoke tests are not root. Open the EUID guard and redirect only the
   # absolute install destinations the product writes, without rewriting paths
   # that already point inside the fixture.
@@ -59,6 +71,10 @@ replacements = {
     'DEFAULT_DIR="/z"': f'DEFAULT_DIR="{fixture}/var/default"',
     '"/usr/local/bin/': f'"{fixture}/usr/local/bin/',
     '"/etc/systemd/system/': f'"{fixture}/etc/systemd/system/',
+    '"/etc/skel': f'"{fixture}/etc/skel',
+    '"/etc/environment.d': f'"{fixture}/etc/environment.d',
+    '"/etc/profile.d': f'"{fixture}/etc/profile.d',
+    '"/etc/fish/conf.d': f'"{fixture}/etc/fish/conf.d',
     '"/tmp/shared_dir_acl_backup_': f'"{fixture}/tmp/shared_dir_acl_backup_',
 }
 default_redirected = False
@@ -74,13 +90,80 @@ if not default_redirected:
     sys.exit('fixture did not redirect DEFAULT_DIR="/z"')
 PY
 
-  cat > "$fixture/bin/getent" <<'EOF'
+  cat > "$fixture/bin/getent" <<EOF
 #!/usr/bin/env bash
-if [[ ${1:-} == group && ${2:-} == wheel ]]; then
-  printf 'wheel:x:10:root,testuser\n'
+if [[ \${1:-} == group && \${2:-} == wheel ]]; then
+  printf 'wheel:x:10:root,testuser\\n'
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == testuser ]]; then
+  printf 'testuser:x:1000:1000:Test:%s:/bin/bash\\n' "$fixture/home/testuser"
+  exit 0
+fi
+if [[ \${1:-} == passwd && \${2:-} == root ]]; then
+  printf 'root:x:0:0:root:%s:/bin/bash\\n' "$fixture/root"
   exit 0
 fi
 exit 2
+EOF
+
+  cat > "$fixture/bin/git" <<EOF
+#!/usr/bin/env bash
+printf 'git %s\\n' "\$*" >> "$log"
+system_cfg="$fixture/var/git-system-config"
+
+if [[ \${1:-} == -C ]]; then
+  shift 2
+fi
+
+if [[ \${1:-} == clone ]]; then
+  dest="\${*: -1}"
+  url=""
+  for arg in "\$@"; do
+    case \$arg in
+      https://*|git@*|ssh://*) url=\$arg ;;
+    esac
+  done
+  mkdir -p "\$dest/.git"
+  printf '%s\\n' "\$url" > "\$dest/.git/remote-url"
+  exit 0
+fi
+
+if [[ \${1:-} == config ]]; then
+  shift
+  key=""
+  value=""
+  get_all=0
+  add=0
+  while ((\$#)); do
+    case \$1 in
+      --system|--global|--local) ;;
+      --get-all) get_all=1 ;;
+      --add) add=1 ;;
+      --*) ;;
+      *)
+        if [[ -z \$key ]]; then
+          key=\$1
+        else
+          value=\$1
+        fi
+        ;;
+    esac
+    shift
+  done
+  mkdir -p "\$(dirname "\$system_cfg")"
+  touch "\$system_cfg"
+  if ((get_all)); then
+    awk -F= -v k="\$key" '\$1 == k { print \$2 }' "\$system_cfg"
+    exit 0
+  fi
+  if ((add)) && [[ -n \$key && -n \$value ]]; then
+    printf '%s=%s\\n' "\$key" "\$value" >> "\$system_cfg"
+  fi
+  exit 0
+fi
+
+exit 0
 EOF
 
   cat > "$fixture/bin/setfacl" <<EOF
@@ -128,9 +211,6 @@ exit 1
 EOF
 
   chmod +x "$fixture/bin"/*
-
-  # Prefer fixture stubs, then the real host tools for mkdir/find/etc.
-  export PATH="$fixture/bin:/usr/bin:/bin"
 }
 
 run_with_path() {
@@ -506,7 +586,11 @@ mkdir -p \
   "$slice_fs/z/pj-omarchy/fo-omarchy" \
   "$slice_fs/z/wallpaper-collection/video_originals" \
   "$slice_fs/z-drive/.sync-state" \
-  "$slice_fs/z-drive/synchub-pull"
+  "$slice_fs/z-drive/synchub-pull" \
+  "$slice/home/testuser/.config/rclone" \
+  "$slice/etc/skel/.config/rclone"
+ln -sfn /etc/rclone/rclone.conf "$slice/home/testuser/.config/rclone/rclone.conf"
+ln -sfn /etc/rclone/rclone.conf "$slice/etc/skel/.config/rclone/rclone.conf"
 
 # Stub /z-drive/cloud as mounted so --slice skips touching it.
 cat > "$slice/bin/mountpoint" <<EOF
@@ -589,9 +673,137 @@ for unit in z-perms z-drive-perms z-home-repos-perms zt-perms android-projects-p
   grep -Fq 'OnUnitActiveSec=30s' "$ROOT_DIR/systemd/${unit}.timer" || \
     fail "systemd/${unit}.timer missing 30s interval"
 done
-grep -Fq '(\.git|\.atlas)' "$ROOT_DIR/scripts/z-perms_watcher.sh" || \
+grep -Fq '(\.git|\.atlas|\.Trash)' "$ROOT_DIR/scripts/z-perms_watcher.sh" || \
   fail 'z-perms_watcher.sh missing workstation exclusions'
-grep -Fq '(\.git|\.atlas|cloud|\.sync-state)' "$ROOT_DIR/scripts/z-drive-perms_watcher.sh" || \
+grep -Fq '(\.git|\.atlas|cloud|\.sync-state|\.Trash)' "$ROOT_DIR/scripts/z-drive-perms_watcher.sh" || \
   fail 'z-drive-perms_watcher.sh missing workstation exclusions'
+
+# --slice clones the slice repos from the current workstation remotes.
+declare -A slice_clone_remotes=(
+  [/z/rf-dotfiles]=https://github.com/robert-flo/rf-dotfiles.git
+  [/z/wallpaper-collection]=https://github.com/robert-flo/wallpaper-collection.git
+  [/z/pj-omarchy]=https://github.com/robert-flo/pj-omarchy.git
+  [/z/nyxuri]=https://github.com/robert-flo/PJ-NIRI-fo-nyxuri.git
+  [/z/nyxuri-upstream]=https://github.com/ech678/Nyxuri.git
+  [/z/nvims/rvim]=https://github.com/robert-flo/rvim.git
+  [/z/nvims/dotfiles-craftzdog]=https://github.com/robert-flo/dotfiles-craftzdog.git
+  [/z/nvims/nvim2k]=https://github.com/2KAbhishek/nvim2k.git
+)
+for rel_dir in "${!slice_clone_remotes[@]}"; do
+  [[ -d "$slice_fs$rel_dir/.git" ]] || fail "--slice did not clone $rel_dir"
+  grep -Fq "${slice_clone_remotes[$rel_dir]}" "$slice_log" || \
+    fail "--slice did not clone $rel_dir from ${slice_clone_remotes[$rel_dir]}"
+  [[ "$(cat "$slice_fs$rel_dir/.git/remote-url")" == "${slice_clone_remotes[$rel_dir]}" ]] || \
+    fail "--slice cloned $rel_dir from the wrong remote"
+done
+grep -Fq 'https://github.com/robert-flo/PJ-NIRI-fo-nyxuri.git' "$slice_log" || \
+  fail '--slice missing nyxuri personal remote'
+grep -Fq ' -b personal ' "$slice_log" || \
+  fail '--slice did not clone personal branches from the current scripts'
+
+# Existing clones are left in place.
+skip_clone="$TEST_ROOT/skip-clone"
+skip_clone_log="$TEST_ROOT/skip-clone.log"
+: > "$skip_clone_log"
+build_fixture "$skip_clone" "$skip_clone_log"
+cat > "$skip_clone/bin/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$skip_clone/bin/mountpoint"
+mkdir -p "$skip_clone/fs/z/rf-dotfiles/.git"
+printf 'keep-me\n' > "$skip_clone/fs/z/rf-dotfiles/.git/KEEPME"
+printf 'https://example.invalid/already-cloned.git\n' > \
+  "$skip_clone/fs/z/rf-dotfiles/.git/remote-url"
+run_with_path "$skip_clone" "$TEST_ROOT/skip-clone.out" \
+  --slice --no-monitoring --root "$skip_clone/fs" || \
+  fail "--slice skip-clone failed: $(cat "$TEST_ROOT/skip-clone.out")"
+[[ -f $skip_clone/fs/z/rf-dotfiles/.git/KEEPME ]] || \
+  fail '--slice overwrote an existing clone'
+grep -E 'git clone.*rf-dotfiles' "$skip_clone_log" && \
+  fail '--slice cloned over an existing /z/rf-dotfiles' || true
+[[ "$(cat "$skip_clone/fs/z/rf-dotfiles/.git/remote-url")" == \
+  'https://example.invalid/already-cloned.git' ]] || \
+  fail '--slice replaced the remote of an existing clone'
+
+# Home and /etc/skel links into /z-drive, Android SDK, wallpapers, Neovim names.
+declare -A zdrive_links=(
+  [_boveda]=/z-drive/boveda
+  [Cloud]=/z-drive/cloud
+  [Idalia]=/z-drive/idalia
+  [Uploads-Gracie]=/z-drive/uploads-gracie
+  [Vaughan]=/z-drive/vaughan
+  [Work/tries]=/z-drive/tries
+  [Android/Sdk]=/opt/android-sdk
+)
+for rel_link in "${!zdrive_links[@]}"; do
+  require_symlink "$slice/home/testuser/$rel_link" "$slice_fs${zdrive_links[$rel_link]}"
+  require_symlink "$slice/etc/skel/$rel_link" "$slice_fs${zdrive_links[$rel_link]}"
+done
+require_symlink "$slice/home/testuser/.local/share/clavis/wallpapers/video" \
+  "$slice_fs/z/wallpaper-collection/video"
+require_symlink "$slice/etc/skel/.local/share/clavis/wallpapers/video" \
+  "$slice_fs/z/wallpaper-collection/video"
+require_symlink "$slice_fs/z/fo-omarchy" "$slice_fs/z/pj-omarchy/fo-omarchy"
+require_symlink "$slice_fs/z/fork-docs" "$slice_fs/z/pj-omarchy/rf-fork-docs"
+require_symlink "$slice_fs/z/nvims/nvim" "$slice_fs/z/nvims/rvim"
+require_symlink "$slice_fs/z/nvims/2kvim" "$slice_fs/z/nvims/nvim2k"
+require_symlink "$slice_fs/z/nvims/cvim" \
+  "$slice_fs/z/nvims/dotfiles-craftzdog/dot_config/nvim"
+
+# chezmoi rclone links stay untouched.
+require_symlink "$slice/home/testuser/.config/rclone/rclone.conf" \
+  /etc/rclone/rclone.conf
+require_symlink "$slice/etc/skel/.config/rclone/rclone.conf" \
+  /etc/rclone/rclone.conf
+
+# Neovim wrappers land in /usr/local/bin.
+for wrapper in nvim rvim cvim 2kvim craftvim; do
+  require_file "$slice/usr/local/bin/$wrapper"
+  grep -Fq 'XDG_CONFIG_DIRS="/z/nvims:' "$slice/usr/local/bin/$wrapper" || \
+    fail "wrapper $wrapper missing XDG_CONFIG_DIRS=/z/nvims"
+done
+grep -Fq 'NVIM_APPNAME="${NVIM_APPNAME:-rvim}"' "$slice/usr/local/bin/nvim" || \
+  fail 'nvim wrapper is not the default rvim wrapper'
+grep -Fq 'NVIM_APPNAME="rvim"' "$slice/usr/local/bin/rvim" || \
+  fail 'rvim wrapper missing NVIM_APPNAME'
+grep -Fq 'NVIM_APPNAME="cvim"' "$slice/usr/local/bin/cvim" || \
+  fail 'cvim wrapper missing NVIM_APPNAME'
+grep -Fq 'NVIM_APPNAME="2kvim"' "$slice/usr/local/bin/2kvim" || \
+  fail '2kvim wrapper missing NVIM_APPNAME'
+grep -Fq 'NVIM_APPNAME="cvim"' "$slice/usr/local/bin/craftvim" || \
+  fail 'craftvim wrapper missing NVIM_APPNAME'
+
+# Android environment.
+require_file "$slice/etc/environment.d/10-android.conf"
+require_file "$slice/etc/profile.d/android.sh"
+require_file "$slice/etc/fish/conf.d/android.fish"
+grep -Fq 'ANDROID_HOME=/opt/android-sdk' "$slice/etc/environment.d/10-android.conf" || \
+  fail 'ANDROID_HOME missing from environment.d'
+grep -Fq 'ANDROID_PROJECTS_DIR=/z/android-projects' \
+  "$slice/etc/environment.d/10-android.conf" || \
+  fail 'ANDROID_PROJECTS_DIR missing from environment.d'
+grep -Fq 'ANDROID_HOME="/opt/android-sdk"' "$slice/etc/profile.d/android.sh" || \
+  fail 'ANDROID_HOME missing from profile.d'
+grep -Fq 'ANDROID_PROJECTS_DIR="/z/android-projects"' \
+  "$slice/etc/profile.d/android.sh" || \
+  fail 'ANDROID_PROJECTS_DIR missing from profile.d'
+
+# git safe.directory for the shared roots.
+for safe_path in /z '/z/*' /z-drive '/z-drive/*' /zt '/zt/*' \
+  /z-home-repos '/z-home-repos/*' /opt/android-sdk '/opt/android-sdk/*' \
+  /z/android-projects '/z/android-projects/*' /opt/src '/opt/src/*'; do
+  grep -Fq "safe.directory $slice_fs$safe_path" "$slice_log" || \
+    fail "--slice did not mark $safe_path as a git safe.directory"
+done
+
+# XDG trash on the shared tops.
+for trash_root in /z /z-drive /zt /z-home-repos /opt/android-sdk /z/android-projects; do
+  [[ -d $slice_fs$trash_root/.Trash ]] || \
+    fail "--slice did not create XDG trash at $trash_root/.Trash"
+  trash_mode="$(stat -c %a "$slice_fs$trash_root/.Trash")"
+  [[ $trash_mode == *770 || $trash_mode == 1777 || $trash_mode == 3770 ]] || \
+    fail "--slice trash at $trash_root/.Trash has mode $trash_mode"
+done
 
 printf 'PASS: shared_dir smoke contract\n'

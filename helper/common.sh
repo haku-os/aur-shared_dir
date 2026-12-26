@@ -32,7 +32,9 @@ Options:
   --no-enable        Install monitoring scripts and units without enabling them.
   --owner USER       Override directory owner (used for /opt/src or explicit targets).
   --root DIR         Root prefix for --slice paths (default: /).
-  --slice            Create/repair all slice directories and install monitoring assets.
+  --slice            Create/repair slice directories, clone slice repos, deliver
+                     links/wrappers/Android/safe.directory/XDG trash, and install
+                     monitoring assets without enabling them.
 
 DIRECTORY values must be absolute paths. Each directory receives mode 2770,
 ACLs for wheel, a permission watcher, and a 30-second backup timer.
@@ -65,15 +67,51 @@ watcher_exclude_regex() {
 
   case "$(basename "$target_dir")" in
     z)
-      printf '%s\n' '(^|/)(\.git|\.atlas)(/|$)'
+      printf '%s\n' '(^|/)(\.git|\.atlas|\.Trash)(/|$)'
       ;;
     z-drive)
-      printf '%s\n' '(^|/)(\.git|\.atlas|cloud|\.sync-state)(/|$)'
+      printf '%s\n' '(^|/)(\.git|\.atlas|cloud|\.sync-state|\.Trash)(/|$)'
       ;;
     *)
-      printf '%s\n' '(^|/)\.git(/|$)'
+      printf '%s\n' '(^|/)(\.git|\.Trash)(/|$)'
       ;;
   esac
+}
+
+ensure_symlink() {
+  local target=$1
+  local link=$2
+  local current
+
+  case $link in
+    */.config/rclone/rclone.conf)
+      return 0
+      ;;
+  esac
+
+  mkdir -p "$(dirname "$link")"
+  if [[ -L $link ]]; then
+    current="$(readlink "$link")"
+    if [[ $current == "$target" ]]; then
+      return 0
+    fi
+  elif [[ -e $link ]]; then
+    warn "Not replacing existing path $link with a symlink."
+    return 0
+  fi
+
+  ln -sfn "$target" "$link"
+}
+
+add_git_safe_directory() {
+  local path=$1
+  local existing
+
+  existing="$(git config --system --get-all safe.directory 2>/dev/null || true)"
+  if printf '%s\n' "$existing" | grep -Fxq -- "$path"; then
+    return 0
+  fi
+  git config --system --add safe.directory "$path"
 }
 
 resolve_directory_owner() {
