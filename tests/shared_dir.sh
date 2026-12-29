@@ -589,6 +589,13 @@ mkdir -p \
   "$slice_fs/z-drive/synchub-pull" \
   "$slice/home/testuser/.config/rclone" \
   "$slice_fs/etc/skel/.config/rclone"
+# Force non-2770 mode so the test verifies drift repair even when TEST_ROOT
+# lives under a setgid parent directory (e.g. /zt/.tmp).
+chmod 0755 \
+  "$slice_fs/z/pj-omarchy" \
+  "$slice_fs/z/wallpaper-collection/video_originals" \
+  "$slice_fs/z-drive/.sync-state" \
+  "$slice_fs/z-drive/synchub-pull"
 ln -sfn /etc/rclone/rclone.conf "$slice/home/testuser/.config/rclone/rclone.conf"
 ln -sfn /etc/rclone/rclone.conf "$slice_fs/etc/skel/.config/rclone/rclone.conf"
 
@@ -642,14 +649,17 @@ run_with_path "$slice_unmounted" "$TEST_ROOT/slice-unmounted.out" \
 grep -Fq "chmod 2770 $slice_unmounted/fs/z-drive/cloud" "$slice_unmounted_log" || \
   fail '--slice did not apply 2770 to unmounted /z-drive/cloud'
 
-# Existing third-party folders receive the contract too.
+# Existing third-party folders receive the contract too (either directly or
+# already converged by the parent directory repair pass).
 for extra_dir in \
   /z/pj-omarchy \
   /z/wallpaper-collection/video_originals \
   /z-drive/.sync-state \
   /z-drive/synchub-pull; do
-  grep -Fq "chmod 2770 $slice_fs$extra_dir" "$slice_log" || \
-    fail "--slice did not apply contract to existing $extra_dir"
+  if ! grep -Fq "chmod 2770 $slice_fs$extra_dir" "$slice_log"; then
+    [[ "$(stat -c '%a' "$slice_fs$extra_dir")" == "2770" ]] || \
+      fail "--slice did not apply contract to existing $extra_dir"
+  fi
 done
 
 # Continuous repair units are installed by --slice without forcing enablement.
@@ -917,5 +927,66 @@ require_output "$TEST_ROOT/links.out" \
 if ((omarchy_host_existed == 0)); then
   [[ ! -e /home/omarchy ]] || fail '--slice --root wrote host /home/omarchy'
 fi
+
+# Idempotency (second run): when owner, mode 2770, and ACLs already match,
+# apply_directory_contract must not run chown/chmod/setfacl or write ACL backups.
+idem="$TEST_ROOT/idem"
+idem_log="$TEST_ROOT/idem.log"
+idem_dir="$idem/z"
+mkdir -p "$idem_dir"
+build_fixture "$idem" "$idem_log"
+cat > "$idem/bin/stat" <<'EOF'
+#!/usr/bin/env bash
+case "${2:-}" in
+  %U:%G) printf 'root:wheel\n' ;;
+  %a) printf '2770\n' ;;
+  *) /usr/bin/stat "$@" ;;
+esac
+EOF
+cat > "$idem/bin/getfacl" <<'EOF'
+#!/usr/bin/env bash
+cat <<'ACL'
+user::rwx
+group::rwx
+group:wheel:rwx
+mask::rwx
+other::---
+default:user::rwx
+default:group::rwx
+default:group:wheel:rwx
+default:mask::rwx
+default:other::---
+ACL
+EOF
+chmod +x "$idem/bin/stat" "$idem/bin/getfacl"
+
+run_with_path "$idem" "$TEST_ROOT/idem.out" --no-monitoring "$idem_dir" || \
+  fail "idempotent run failed: $(cat "$TEST_ROOT/idem.out")"
+[[ ! -s $idem_log ]] || \
+  fail "idempotent run mutated converged directory: $(cat "$idem_log")"
+if compgen -G "$idem/tmp/shared_dir_acl_backup_*" >/dev/null; then
+  fail 'idempotent run created an ACL backup for a converged directory'
+fi
+require_output "$TEST_ROOT/idem.out" 'Directory already converged; no changes applied.'
+
+# Partial drift: only mode is wrong; owner and ACLs must not be rewritten.
+: > "$idem_log"
+cat > "$idem/bin/stat" <<'EOF'
+#!/usr/bin/env bash
+case "${2:-}" in
+  %U:%G) printf 'root:wheel\n' ;;
+  %a) printf '0755\n' ;;
+  *) /usr/bin/stat "$@" ;;
+esac
+EOF
+chmod +x "$idem/bin/stat"
+run_with_path "$idem" "$TEST_ROOT/idem-drift.out" --no-monitoring "$idem_dir" || \
+  fail "partial drift run failed: $(cat "$TEST_ROOT/idem-drift.out")"
+grep -Fq "chmod 2770 $idem_dir" "$idem_log" || \
+  fail 'partial drift run did not fix mode to 2770'
+! grep -Fq "chown root:wheel $idem_dir" "$idem_log" || \
+  fail "partial drift run ran contract chown unnecessarily: $(cat "$idem_log")"
+! grep -Fq "setfacl -b $idem_dir" "$idem_log" || \
+  fail "partial drift run reset ACLs unnecessarily: $(cat "$idem_log")"
 
 printf 'PASS: shared_dir smoke contract\n'
