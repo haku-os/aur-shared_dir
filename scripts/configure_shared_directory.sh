@@ -10,12 +10,41 @@ install_fix_script() {
   ok "Fix script created at $fix_script"
 }
 
+backup_directory_acls() {
+  local shared_dir=$1
+  local slug
+  local backup_file
+
+  if ! command -v getfacl &>/dev/null || ! getfacl "$shared_dir" &>/dev/null; then
+    return 0
+  fi
+
+  slug="$(service_name_for_dir "$shared_dir")"
+  backup_file="/tmp/shared_dir_acl_backup_${slug}_$(date +%Y%m%d_%H%M%S).txt"
+  getfacl "$shared_dir" > "$backup_file" 2>/dev/null || true
+  info "ACL backup saved to: $backup_file"
+}
+
+directory_has_required_acls() {
+  local shared_dir=$1
+  local acls
+
+  acls="$(getfacl -p "$shared_dir" 2>/dev/null)" || return 1
+  grep -qx "group:${SHARE_GROUP}:rwx" <<<"$acls" &&
+    grep -qx 'mask::rwx' <<<"$acls" &&
+    grep -qx "default:group:${SHARE_GROUP}:rwx" <<<"$acls" &&
+    grep -qx 'default:mask::rwx' <<<"$acls"
+}
+
 apply_directory_contract() {
   local shared_dir=$1
   local explicit_owner=${2:-}
   local owner
-  local backup_file
-  local slug
+  local existed=false
+  local backed_up=false
+  local changed=false
+  local current_owner=""
+  local current_mode=""
   local source_fix_script="$SCRIPT_DIR/scripts/$FIX_SCRIPT_NAME"
 
   if is_mountpoint "$shared_dir"; then
@@ -25,52 +54,82 @@ apply_directory_contract() {
 
   step "4/9 - Creating directory $shared_dir..."
   if [[ -d $shared_dir ]]; then
-    warn "Directory $shared_dir already exists."
-    warn 'Existing files will be preserved and permissions will be updated.'
-
-    if getfacl "$shared_dir" &>/dev/null; then
-      slug="$(service_name_for_dir "$shared_dir")"
-      backup_file="/tmp/shared_dir_acl_backup_${slug}_$(date +%Y%m%d_%H%M%S).txt"
-      getfacl "$shared_dir" > "$backup_file" 2>/dev/null || true
-      info "ACL backup saved to: $backup_file"
-    fi
+    existed=true
+    ok "Directory $shared_dir already exists."
   elif ! mkdir -p "$shared_dir"; then
     error "Could not create directory $shared_dir."
     return 1
   else
+    changed=true
     ok "Directory $shared_dir created."
   fi
 
   owner="$(resolve_directory_owner "$shared_dir" "$explicit_owner")"
 
   step '5/9 - Configuring owner and base permissions...'
-  if ! chown "${owner}:${SHARE_GROUP}" "$shared_dir"; then
-    error "Could not change owner of $shared_dir."
-    return 1
+  if [[ $existed == true ]]; then
+    current_owner="$(stat -c '%U:%G' "$shared_dir" 2>/dev/null || true)"
   fi
-  ok "Owner set to: ${owner}:${SHARE_GROUP}"
+  if [[ $current_owner == "${owner}:${SHARE_GROUP}" ]]; then
+    ok "Owner already set to: ${owner}:${SHARE_GROUP}"
+  else
+    if [[ $existed == true && $backed_up == false ]]; then
+      backup_directory_acls "$shared_dir"
+      backed_up=true
+    fi
+    if ! chown "${owner}:${SHARE_GROUP}" "$shared_dir"; then
+      error "Could not change owner of $shared_dir."
+      return 1
+    fi
+    changed=true
+    ok "Owner set to: ${owner}:${SHARE_GROUP}"
+  fi
 
-  if ! chmod 2770 "$shared_dir"; then
-    error "Could not set permissions on $shared_dir."
-    return 1
+  if [[ $existed == true ]]; then
+    current_mode="$(stat -c '%a' "$shared_dir" 2>/dev/null || true)"
   fi
-  ok 'Base permissions set: 2770 (SGID + rwx owner/group, no sticky bit)'
+  if [[ $current_mode == "2770" ]]; then
+    ok 'Base permissions already set: 2770 (SGID + rwx owner/group, no sticky bit)'
+  else
+    if [[ $existed == true && $backed_up == false ]]; then
+      backup_directory_acls "$shared_dir"
+      backed_up=true
+    fi
+    if ! chmod 2770 "$shared_dir"; then
+      error "Could not set permissions on $shared_dir."
+      return 1
+    fi
+    changed=true
+    ok 'Base permissions set: 2770 (SGID + rwx owner/group, no sticky bit)'
+  fi
 
   step "6/9 - Applying ACLs for full access for group $SHARE_GROUP..."
-  setfacl -b "$shared_dir" 2>/dev/null || true
-  if ! setfacl -m g:"$SHARE_GROUP":rwx -m m::rwx "$shared_dir" 2>/dev/null; then
-    warn 'No existing files to apply ACLs to, or there was a minor error.'
+  if [[ $existed == true ]] && directory_has_required_acls "$shared_dir"; then
+    ok 'ACLs already configured.'
+  else
+    if [[ $existed == true && $backed_up == false ]]; then
+      backup_directory_acls "$shared_dir"
+    fi
+    setfacl -b "$shared_dir" 2>/dev/null || true
+    if ! setfacl -m g:"$SHARE_GROUP":rwx -m m::rwx "$shared_dir" 2>/dev/null; then
+      warn 'No existing files to apply ACLs to, or there was a minor error.'
+    fi
+    if ! setfacl -d -m g:"$SHARE_GROUP":rwx -m m::rwx "$shared_dir"; then
+      error 'Could not apply default ACLs.'
+      return 1
+    fi
+    changed=true
+    ok 'ACLs applied successfully.'
   fi
-  if ! setfacl -d -m g:"$SHARE_GROUP":rwx -m m::rwx "$shared_dir"; then
-    error 'Could not apply default ACLs.'
-    return 1
-  fi
-  ok 'ACLs applied successfully.'
 
-  if [[ $(basename "$shared_dir") != .sync-state ]]; then
-    "$source_fix_script" "$shared_dir" "$SHARE_GROUP"
+  if [[ $changed == true ]]; then
+    if [[ $(basename "$shared_dir") != .sync-state ]]; then
+      "$source_fix_script" "$shared_dir" "$SHARE_GROUP"
+    fi
+    ok 'Permissions fixed on initial run.'
+  else
+    ok 'Directory already converged; no changes applied.'
   fi
-  ok 'Permissions fixed on initial run.'
 }
 
 install_directory_monitoring() {
